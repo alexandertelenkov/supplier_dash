@@ -92,6 +92,7 @@ type SupplierOverride = {
   canonicalName?: string;
   risk?: RiskLevel;
   contractStatus?: ContractStatus;
+  evaluated?: boolean;
   note?: string;
 };
 
@@ -601,10 +602,11 @@ function buildSupplierMaster(
     const risk: RiskLevel = ov?.risk ?? (dataRisk !== "Unknown" ? dataRisk : policyRisk);
 
     // "Evaluated" means we have a decision that is not Unknown
-    const evaluated =
+    const evaluatedFromData =
       evaluatedFromFlags(flags) ||
       (ov?.risk !== undefined && ov?.risk !== "Unknown") ||
       (dataRisk === "Unknown" && policyRisk !== "Unknown");
+    const evaluated = ov?.evaluated ?? evaluatedFromData;
 
     // Contract status: override wins, else infer from status strings
     const statusStrings = rows.map((r) => r.status).filter(Boolean) as string[];
@@ -810,6 +812,11 @@ function EmptyState({ title, subtitle }: { title: string; subtitle?: string }) {
   );
 }
 
+function shortLabel(value: string, max = 18) {
+  if (value.length <= max) return value;
+  return `${value.slice(0, Math.max(0, max - 1))}…`;
+}
+
 // -----------------------------
 // Main App
 // -----------------------------
@@ -818,6 +825,9 @@ export default function SupplierRiskOpsDashboard() {
   const [db, setDB] = useState<PersistedDB>(() => loadDB());
   const [actor, setActor] = useState("Hero");
   const [activeTab, setActiveTab] = useState("overview");
+  const [overviewCountry, setOverviewCountry] = useState<"Overall" | "Austria" | "Switzerland">("Overall");
+  const [overviewInsight, setOverviewInsight] = useState<{ title: string; detail: string } | null>(null);
+  const [fastActionSort, setFastActionSort] = useState<"spend" | "name" | "risk" | "contract">("spend");
 
   // filters
   const [q, setQ] = useState("");
@@ -833,6 +843,18 @@ export default function SupplierRiskOpsDashboard() {
   const [bulkRisk, setBulkRisk] = useState<RiskLevel>("High");
   const [bulkContract, setBulkContract] = useState<ContractStatus>("Sent");
   const [bulkCanonicalName, setBulkCanonicalName] = useState("");
+  const [bulkEvaluation, setBulkEvaluation] = useState<"Evaluated" | "Not evaluated">("Evaluated");
+  const [bulkNameQuery, setBulkNameQuery] = useState("");
+
+  // selection actions (supplier table)
+  const [selectedSuppliers, setSelectedSuppliers] = useState<string[]>([]);
+  const [selectionRisk, setSelectionRisk] = useState<RiskLevel | "Keep">("Keep");
+  const [selectionEvaluation, setSelectionEvaluation] = useState<"Keep" | "Evaluated" | "Not evaluated">("Keep");
+
+  // sorting
+  const [drillSort, setDrillSort] = useState<{ key: string; dir: "asc" | "desc" }>({ key: "spendInSlice", dir: "desc" });
+  const [categorySort, setCategorySort] = useState<{ key: string; dir: "asc" | "desc" }>({ key: "highRiskSuppliers", dir: "desc" });
+  const [topSpendSort, setTopSpendSort] = useState<"highRiskSpend" | "totalSpend">("highRiskSpend");
 
   // rule editor
   const [newRuleScope, setNewRuleScope] = useState<CategoryRule["scope"]>("Category");
@@ -853,31 +875,49 @@ export default function SupplierRiskOpsDashboard() {
     saveDB(db);
   }, [db]);
 
+  useEffect(() => {
+    setDrillCategory(null);
+    setDrillCountry(null);
+    setOverviewInsight(null);
+  }, [overviewCountry]);
+
   const suppliers = useMemo(
     () => buildSupplierMaster(db.factRows, db.overrides, db.categoryRules, db.log),
     [db.factRows, db.overrides, db.categoryRules, db.log]
   );
 
+  const overviewSuppliers = useMemo(() => {
+    if (overviewCountry === "Overall") return suppliers;
+    return suppliers.filter((s) => s.countries.includes(overviewCountry));
+  }, [suppliers, overviewCountry]);
+
+  const overviewFactRows = useMemo(() => {
+    if (overviewCountry === "Overall") return db.factRows;
+    return db.factRows.filter((r) => safeStr(r.country) === overviewCountry);
+  }, [db.factRows, overviewCountry]);
+
   const duplicates = useMemo(() => buildDuplicates(suppliers), [suppliers]);
   const categoryMetrics = useMemo(() => buildCategoryMetrics(db.factRows, suppliers), [db.factRows, suppliers]);
   const countryMetrics = useMemo(() => buildCountryMetrics(db.factRows, suppliers), [db.factRows, suppliers]);
+  const overviewCategoryMetrics = useMemo(() => buildCategoryMetrics(overviewFactRows, overviewSuppliers), [overviewFactRows, overviewSuppliers]);
+  const overviewCountryMetrics = useMemo(() => buildCountryMetrics(overviewFactRows, overviewSuppliers), [overviewFactRows, overviewSuppliers]);
   const categories = useMemo(() => ["All", ...uniq(categoryMetrics.map((c) => c.category)).sort()], [categoryMetrics]);
 
-  const kpis = useMemo(() => {
-    const total = suppliers.length;
-    const high = suppliers.filter((s) => s.risk === "High").length;
-    const signed = suppliers.filter((s) => s.contractStatus === "Signed").length;
-    const sent = suppliers.filter((s) => s.contractStatus === "Sent").length;
-    const notEval = suppliers.filter((s) => !s.evaluated).length;
+  const overviewKpis = useMemo(() => {
+    const total = overviewSuppliers.length;
+    const high = overviewSuppliers.filter((s) => s.risk === "High").length;
+    const signed = overviewSuppliers.filter((s) => s.contractStatus === "Signed").length;
+    const sent = overviewSuppliers.filter((s) => s.contractStatus === "Sent").length;
+    const notEval = overviewSuppliers.filter((s) => !s.evaluated).length;
     const completion = high ? signed / high : 0;
-    const dqDup = duplicates.length;
+    const dqDup = duplicates.filter((d) => overviewSuppliers.some((s) => s.code === d.code)).length;
     return { total, high, signed, sent, notEval, completion, dqDup };
-  }, [suppliers, duplicates]);
+  }, [overviewSuppliers, duplicates]);
 
   const funnelData = useMemo(() => {
-    const high = suppliers.filter((s) => s.risk === "High").length;
-    const signed = suppliers.filter((s) => s.contractStatus === "Signed").length;
-    const sent = suppliers.filter((s) => s.contractStatus === "Sent").length;
+    const high = overviewSuppliers.filter((s) => s.risk === "High").length;
+    const signed = overviewSuppliers.filter((s) => s.contractStatus === "Signed").length;
+    const sent = overviewSuppliers.filter((s) => s.contractStatus === "Sent").length;
     const pending = Math.max(high - signed, 0);
     return [
       { stage: "High risk", value: high },
@@ -885,29 +925,28 @@ export default function SupplierRiskOpsDashboard() {
       { stage: "Signed", value: signed },
       { stage: "Pending", value: pending },
     ];
-  }, [suppliers]);
+  }, [overviewSuppliers]);
 
   const topRiskyByCount = useMemo(() => {
-    return [...categoryMetrics]
-      .filter((c) => c.suppliers >= 10)
-      .sort((a, b) => b.highRiskSuppliers - a.highRiskSuppliers)
-      .slice(0, 10);
-  }, [categoryMetrics]);
+    return [...overviewCategoryMetrics]
+      .filter((c) => c.suppliers > 0)
+      .sort((a, b) => b.highRiskSuppliers - a.highRiskSuppliers);
+  }, [overviewCategoryMetrics]);
 
   const topRiskyBySpend = useMemo(() => {
-    return [...categoryMetrics]
+    const key = topSpendSort;
+    return [...overviewCategoryMetrics]
       .filter((c) => Math.abs(c.totalSpend) > 0)
-      .sort((a, b) => b.highRiskSpend - a.highRiskSpend)
-      .slice(0, 10);
-  }, [categoryMetrics]);
+      .sort((a, b) => (b[key] as number) - (a[key] as number));
+  }, [overviewCategoryMetrics, topSpendSort]);
 
   const topCountriesByCount = useMemo(() => {
-    return [...countryMetrics].sort((a, b) => b.suppliers - a.suppliers).slice(0, 10);
-  }, [countryMetrics]);
+    return [...overviewCountryMetrics].sort((a, b) => b.suppliers - a.suppliers).slice(0, 10);
+  }, [overviewCountryMetrics]);
 
   const topCountriesBySpend = useMemo(() => {
-    return [...countryMetrics].sort((a, b) => b.totalSpend - a.totalSpend).slice(0, 10);
-  }, [countryMetrics]);
+    return [...overviewCountryMetrics].sort((a, b) => b.totalSpend - a.totalSpend).slice(0, 10);
+  }, [overviewCountryMetrics]);
 
   const riskMix = useMemo(() => {
     const buckets: Record<RiskLevel, { suppliers: number; spend: number }> = {
@@ -915,7 +954,7 @@ export default function SupplierRiskOpsDashboard() {
       "Non-risk": { suppliers: 0, spend: 0 },
       Unknown: { suppliers: 0, spend: 0 },
     };
-    for (const s of suppliers) {
+    for (const s of overviewSuppliers) {
       buckets[s.risk].suppliers += 1;
       buckets[s.risk].spend += s.totalSpend;
     }
@@ -924,7 +963,10 @@ export default function SupplierRiskOpsDashboard() {
       suppliers: buckets[r].suppliers,
       spend: buckets[r].spend,
     }));
-  }, [suppliers]);
+  }, [overviewSuppliers]);
+
+  const categoryChartHeight = Math.max(320, topRiskyByCount.length * 28);
+  const spendChartHeight = Math.max(320, topRiskyBySpend.length * 28);
   const supplierByCode = useMemo(() => {
     const m = new Map<string, SupplierMaster>();
     for (const s of suppliers) m.set(s.code, s);
@@ -934,7 +976,7 @@ export default function SupplierRiskOpsDashboard() {
   const drillSuppliers = useMemo(() => {
     if (!drillCategory) return [] as any[];
     const by: Record<string, { spend: number; po: number }> = {};
-    for (const r of db.factRows) {
+    for (const r of overviewFactRows) {
       if (safeStr(r.category) !== drillCategory) continue;
       const code = normCode(r.supplierCode);
       if (!code) continue;
@@ -960,12 +1002,12 @@ export default function SupplierRiskOpsDashboard() {
       })
       .sort((a: any, b: any) => b.spendInSlice - a.spendInSlice)
       .slice(0, 500);
-  }, [drillCategory, db.factRows, supplierByCode]);
+  }, [drillCategory, overviewFactRows, supplierByCode]);
 
   const drillSuppliersByCountry = useMemo(() => {
     if (!drillCountry) return [] as any[];
     const by: Record<string, { spend: number; po: number }> = {};
-    for (const r of db.factRows) {
+    for (const r of overviewFactRows) {
       const c = safeStr(r.country) || "(unknown)";
       if (c !== drillCountry) continue;
       const code = normCode(r.supplierCode);
@@ -992,7 +1034,42 @@ export default function SupplierRiskOpsDashboard() {
       })
       .sort((a: any, b: any) => b.spendInSlice - a.spendInSlice)
       .slice(0, 500);
-  }, [drillCountry, db.factRows, supplierByCode]);
+  }, [drillCountry, overviewFactRows, supplierByCode]);
+
+  const drillRows = useMemo(() => {
+    const rows = drillCategory ? drillSuppliers : drillSuppliersByCountry;
+    const sorted = [...rows].sort((a: any, b: any) => {
+      const dir = drillSort.dir === "asc" ? 1 : -1;
+      const key = drillSort.key;
+      const getValue = (item: any) => {
+        if (key === "supplier") return safeStr(item.canonicalName);
+        if (key === "risk") return safeStr(item.risk);
+        if (key === "contract") return safeStr(item.contractStatus);
+        if (key === "poInSlice") return item.poInSlice ?? 0;
+        if (key === "spendInSlice") return item.spendInSlice ?? 0;
+        if (key === "totalSpend") return item.totalSpend ?? 0;
+        if (key === "category") return safeStr(drillCategory ?? item.categories?.[0] ?? "");
+        return 0;
+      };
+      const av = getValue(a);
+      const bv = getValue(b);
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return safeStr(av).localeCompare(safeStr(bv)) * dir;
+    });
+    return sorted;
+  }, [drillCategory, drillSuppliers, drillSuppliersByCountry, drillSort]);
+
+  const sortedCategoryMetrics = useMemo(() => {
+    const sorted = [...categoryMetrics].sort((a, b) => {
+      const dir = categorySort.dir === "asc" ? 1 : -1;
+      const key = categorySort.key;
+      const av = (a as any)[key];
+      const bv = (b as any)[key];
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return safeStr(av).localeCompare(safeStr(bv)) * dir;
+    });
+    return sorted;
+  }, [categoryMetrics, categorySort]);
 
   const supplierFiltered = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -1014,6 +1091,15 @@ export default function SupplierRiskOpsDashboard() {
       .slice(0, 1500); // guardrail for UI
   }, [suppliers, q, riskFilter, evalFilter, contractFilter, categoryFilter]);
 
+  const bulkNameMatches = useMemo(() => {
+    const needle = bulkNameQuery.trim().toLowerCase();
+    if (!needle) return [] as SupplierMaster[];
+    return suppliers
+      .filter((s) => s.canonicalName.toLowerCase().includes(needle) || s.code.toLowerCase().includes(needle))
+      .sort((a, b) => a.canonicalName.localeCompare(b.canonicalName))
+      .slice(0, 100);
+  }, [bulkNameQuery, suppliers]);
+
   const worklist = useMemo(() => {
     // Fast Action list: High risk and not signed
     return suppliers
@@ -1021,6 +1107,17 @@ export default function SupplierRiskOpsDashboard() {
       .sort((a, b) => b.totalSpend - a.totalSpend)
       .slice(0, 200);
   }, [suppliers]);
+
+  const overviewWorklist = useMemo(() => {
+    const list = overviewSuppliers.filter((s) => s.risk === "High" && s.contractStatus !== "Signed");
+    const sorted = [...list].sort((a, b) => {
+      if (fastActionSort === "name") return a.canonicalName.localeCompare(b.canonicalName);
+      if (fastActionSort === "risk") return a.risk.localeCompare(b.risk);
+      if (fastActionSort === "contract") return a.contractStatus.localeCompare(b.contractStatus);
+      return b.totalSpend - a.totalSpend;
+    });
+    return sorted.slice(0, 200);
+  }, [overviewSuppliers, fastActionSort]);
 
   function pushLog(entry: Omit<LogEntry, "id" | "ts" | "actor">) {
     const e: LogEntry = { id: uuid(), ts: nowIso(), actor, ...entry };
@@ -1189,41 +1286,39 @@ export default function SupplierRiskOpsDashboard() {
     );
   }
 
-  function bulkApplyRisk() {
-    const codes = parseCodes(bulkCodes);
+  function applyOverrideToCodes(codes: string[], patch: Partial<SupplierOverride>, summary: string, details: any) {
     if (!codes.length) return;
-
     setDB((prev) => {
       const next = { ...prev.overrides };
       for (const c of codes) {
-        next[c] = { ...(next[c] || {}), risk: bulkRisk };
+        next[c] = { ...(next[c] || {}), ...patch };
       }
       return { ...prev, overrides: next };
     });
-
     pushLog({
       type: "BULK_UPDATE",
-      summary: `Bulk risk set: ${bulkRisk} for ${codes.length} suppliers`,
-      details: { action: "risk", risk: bulkRisk, count: codes.length, sample: codes.slice(0, 20) },
+      summary,
+      details,
+    });
+  }
+
+  function bulkApplyRisk() {
+    const codes = parseCodes(bulkCodes);
+    applyOverrideToCodes(codes, { risk: bulkRisk }, `Bulk risk set: ${bulkRisk} for ${codes.length} suppliers`, {
+      action: "risk",
+      risk: bulkRisk,
+      count: codes.length,
+      sample: codes.slice(0, 20),
     });
   }
 
   function bulkApplyContractStatus() {
     const codes = parseCodes(bulkCodes);
-    if (!codes.length) return;
-
-    setDB((prev) => {
-      const next = { ...prev.overrides };
-      for (const c of codes) {
-        next[c] = { ...(next[c] || {}), contractStatus: bulkContract };
-      }
-      return { ...prev, overrides: next };
-    });
-
-    pushLog({
-      type: "BULK_UPDATE",
-      summary: `Bulk contract status: ${bulkContract} for ${codes.length} suppliers`,
-      details: { action: "contractStatus", status: bulkContract, count: codes.length, sample: codes.slice(0, 20) },
+    applyOverrideToCodes(codes, { contractStatus: bulkContract }, `Bulk contract status: ${bulkContract} for ${codes.length} suppliers`, {
+      action: "contractStatus",
+      status: bulkContract,
+      count: codes.length,
+      sample: codes.slice(0, 20),
     });
   }
 
@@ -1245,6 +1340,56 @@ export default function SupplierRiskOpsDashboard() {
       summary: `Bulk canonical name set for ${codes.length} suppliers`,
       details: { action: "canonicalName", name, count: codes.length, sample: codes.slice(0, 20) },
     });
+  }
+
+  function bulkApplyEvaluation() {
+    const codes = parseCodes(bulkCodes);
+    if (!codes.length) return;
+    const evaluated = bulkEvaluation === "Evaluated";
+    applyOverrideToCodes(codes, { evaluated }, `Bulk evaluation set: ${bulkEvaluation} for ${codes.length} suppliers`, {
+      action: "evaluated",
+      evaluated,
+      count: codes.length,
+      sample: codes.slice(0, 20),
+    });
+  }
+
+  function addBulkCode(code: string) {
+    const codes = parseCodes(`${bulkCodes}\n${code}`);
+    setBulkCodes(codes.join("\n"));
+  }
+
+  function toggleSelectedSupplier(code: string) {
+    setSelectedSuppliers((prev) => (prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]));
+  }
+
+  function setSelectedFromVisible(visible: SupplierMaster[], checked: boolean) {
+    if (!checked) {
+      setSelectedSuppliers([]);
+      return;
+    }
+    setSelectedSuppliers(visible.map((s) => s.code));
+  }
+
+  function applySelectionBulk() {
+    if (!selectedSuppliers.length) return;
+    const patch: Partial<SupplierOverride> = {};
+    if (selectionRisk !== "Keep") patch.risk = selectionRisk;
+    if (selectionEvaluation !== "Keep") patch.evaluated = selectionEvaluation === "Evaluated";
+    if (!Object.keys(patch).length) return;
+    applyOverrideToCodes(
+      selectedSuppliers,
+      patch,
+      `Selection update: ${selectedSuppliers.length} suppliers`,
+      { action: "selection", patch, count: selectedSuppliers.length, sample: selectedSuppliers.slice(0, 20) }
+    );
+  }
+
+  function toggleSortKey(
+    setter: React.Dispatch<React.SetStateAction<{ key: string; dir: "asc" | "desc" }>>,
+    key: string
+  ) {
+    setter((prev) => (prev.key === key ? { key, dir: prev.dir === "asc" ? "desc" : "asc" } : { key, dir: "desc" }));
   }
 
   function setCanonical(code: string, name: string) {
@@ -1494,6 +1639,20 @@ export default function SupplierRiskOpsDashboard() {
               <EmptyState title="No data loaded" subtitle="Import your XLSX tracker (recommended) or a DB snapshot (JSON)." />
             ) : (
               <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-xs text-muted-foreground">Overview scope</div>
+                  {(["Overall", "Austria", "Switzerland"] as const).map((c) => (
+                    <Button
+                      key={c}
+                      size="sm"
+                      variant={overviewCountry === c ? "secondary" : "outline"}
+                      onClick={() => setOverviewCountry(c)}
+                    >
+                      {c}
+                    </Button>
+                  ))}
+                </div>
+
                 <div className="grid gap-3 md:grid-cols-6">
                   <Card className="md:col-span-2">
                     <CardHeader className="pb-2">
@@ -1502,7 +1661,7 @@ export default function SupplierRiskOpsDashboard() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-3xl font-semibold">{kpis.total}</div>
+                      <div className="text-3xl font-semibold">{overviewKpis.total}</div>
                       <div className="mt-1 text-sm text-muted-foreground">Unique supplier codes</div>
                     </CardContent>
                   </Card>
@@ -1514,7 +1673,7 @@ export default function SupplierRiskOpsDashboard() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-3xl font-semibold">{kpis.high}</div>
+                      <div className="text-3xl font-semibold">{overviewKpis.high}</div>
                       <div className="mt-1 text-sm text-muted-foreground">Contract required</div>
                     </CardContent>
                   </Card>
@@ -1526,7 +1685,7 @@ export default function SupplierRiskOpsDashboard() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-3xl font-semibold">{kpis.signed}</div>
+                      <div className="text-3xl font-semibold">{overviewKpis.signed}</div>
                       <div className="mt-1 text-sm text-muted-foreground">Agreements signed</div>
                     </CardContent>
                   </Card>
@@ -1538,7 +1697,7 @@ export default function SupplierRiskOpsDashboard() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-3xl font-semibold">{kpis.notEval}</div>
+                      <div className="text-3xl font-semibold">{overviewKpis.notEval}</div>
                       <div className="mt-1 text-sm text-muted-foreground">Needs decision</div>
                     </CardContent>
                   </Card>
@@ -1550,7 +1709,7 @@ export default function SupplierRiskOpsDashboard() {
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-3xl font-semibold">{kpis.dqDup}</div>
+                      <div className="text-3xl font-semibold">{overviewKpis.dqDup}</div>
                       <div className="mt-1 text-sm text-muted-foreground">Code → multiple names</div>
                     </CardContent>
                   </Card>
@@ -1568,7 +1727,15 @@ export default function SupplierRiskOpsDashboard() {
                           <XAxis dataKey="stage" />
                           <YAxis />
                           <Tooltip />
-                          <Bar dataKey="value" />
+                          <Bar
+                            dataKey="value"
+                            onClick={(d: any) =>
+                              setOverviewInsight({
+                                title: `Funnel stage — ${d?.payload?.stage}`,
+                                detail: `Source: Supplier master filtered by ${overviewCountry}. Funnel shows high risk → sent → signed → pending counts.`,
+                              })
+                            }
+                          />
                         </BarChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1579,7 +1746,20 @@ export default function SupplierRiskOpsDashboard() {
                       <CardTitle className="text-base">Fast Action Queue (Top 200)</CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="text-sm text-muted-foreground">High risk and not signed — sorted by spend.</div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm text-muted-foreground">High risk and not signed — sorted by</div>
+                        <Select value={fastActionSort} onValueChange={(v: any) => setFastActionSort(v)}>
+                          <SelectTrigger className="w-[160px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="spend">Spend</SelectItem>
+                            <SelectItem value="name">Name</SelectItem>
+                            <SelectItem value="risk">Risk</SelectItem>
+                            <SelectItem value="contract">Contract</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
                       <div className="mt-3 max-h-[240px] overflow-auto rounded-xl border">
                         <Table>
                           <TableHeader>
@@ -1591,10 +1771,22 @@ export default function SupplierRiskOpsDashboard() {
                             </TableRow>
                           </TableHeader>
                           <TableBody>
-                            {worklist.slice(0, 12).map((s) => (
-                              <TableRow key={s.code} className="cursor-pointer" onClick={() => setActiveTab("suppliers")}>
+                            {overviewWorklist.slice(0, 12).map((s) => (
+                              <TableRow key={s.code}>
                                 <TableCell>
-                                  <div className="font-medium">{s.canonicalName}</div>
+                                  <button
+                                    className="text-left font-medium text-primary hover:underline"
+                                    onClick={() => {
+                                      setActiveTab("suppliers");
+                                      setQ(s.code);
+                                      setRiskFilter("All");
+                                      setEvalFilter("All");
+                                      setContractFilter("All");
+                                      setCategoryFilter("All");
+                                    }}
+                                  >
+                                    {s.canonicalName}
+                                  </button>
                                   <div className="text-xs text-muted-foreground">{s.code}</div>
                                 </TableCell>
                                 <TableCell>
@@ -1611,7 +1803,7 @@ export default function SupplierRiskOpsDashboard() {
                       </div>
                       <div className="mt-3 flex items-center justify-between">
                         <div className="text-xs text-muted-foreground">Completion (Signed / High risk)</div>
-                        <div className="text-sm font-semibold">{(kpis.completion * 100).toFixed(0)}%</div>
+                        <div className="text-sm font-semibold">{(overviewKpis.completion * 100).toFixed(0)}%</div>
                       </div>
                     </CardContent>
                   </Card>
@@ -1622,53 +1814,136 @@ export default function SupplierRiskOpsDashboard() {
                     <CardHeader>
                       <CardTitle className="text-base">Top risky categories (by suppliers)</CardTitle>
                     </CardHeader>
-                    <CardContent className="h-[320px]">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart
-                          data={topRiskyByCount}
-                          layout="vertical"
-                          margin={{ left: 60 }}
-                          onClick={(state: any) => {
-                            const label = state?.activeLabel;
-                            if (label) setDrillCategory(label);
-                          }}
-                        >
-                          <CartesianGrid strokeDasharray="3 3" />
-                          <XAxis type="number" />
-                          <YAxis dataKey="category" type="category" width={160} />
-                          <Tooltip />
-                          <Legend />
-                          <Bar dataKey="highRiskSuppliers" name="High risk suppliers" onClick={(d: any) => setDrillCategory(d?.payload?.category ?? null)} />
-                          <Bar dataKey="suppliers" name="Total suppliers" onClick={(d: any) => setDrillCategory(d?.payload?.category ?? null)} />
-                        </BarChart>
-                      </ResponsiveContainer>
+                    <CardContent className="max-h-[360px] overflow-auto">
+                      <div style={{ height: categoryChartHeight }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={topRiskyByCount}
+                            layout="vertical"
+                            margin={{ left: 80 }}
+                            onClick={(state: any) => {
+                              const label = state?.activeLabel;
+                              if (label) {
+                                setDrillCategory(label);
+                                setOverviewInsight({
+                                  title: `Category suppliers — ${label}`,
+                                  detail: `Source: Supplier master & fact rows filtered by ${overviewCountry}. Bars show high-risk vs total suppliers by category.`,
+                                });
+                              }
+                            }}
+                          >
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis type="number" />
+                            <YAxis dataKey="category" type="category" width={200} tickFormatter={(v: any) => shortLabel(String(v), 26)} />
+                            <Tooltip labelFormatter={(v: any) => String(v)} />
+                            <Legend />
+                            <Bar
+                              dataKey="highRiskSuppliers"
+                              name="High risk suppliers"
+                              fill="#fca5a5"
+                              onClick={(d: any) => {
+                                const label = d?.payload?.category;
+                                if (label) {
+                                  setDrillCategory(label);
+                                  setOverviewInsight({
+                                    title: `High risk suppliers — ${label}`,
+                                    detail: `Source: Supplier master & fact rows filtered by ${overviewCountry}. High risk bar uses overrides + data flags + policy rules.`,
+                                  });
+                                }
+                              }}
+                            />
+                            <Bar
+                              dataKey="suppliers"
+                              name="Total suppliers"
+                              fill="#93c5fd"
+                              onClick={(d: any) => {
+                                const label = d?.payload?.category;
+                                if (label) {
+                                  setDrillCategory(label);
+                                  setOverviewInsight({
+                                    title: `Total suppliers — ${label}`,
+                                    detail: `Source: Supplier master & fact rows filtered by ${overviewCountry}. Total suppliers include all risk states.`,
+                                  });
+                                }
+                              }}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
                     </CardContent>
                   </Card>
 
                   <Card>
                     <CardHeader>
-                      <CardTitle className="text-base">Top risky categories (by spend)</CardTitle>
+                      <CardTitle className="flex items-center justify-between text-base">
+                        <span>Top risky categories (by spend)</span>
+                        <Select value={topSpendSort} onValueChange={(v: any) => setTopSpendSort(v)}>
+                          <SelectTrigger className="w-[180px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="highRiskSpend">Sort: High risk spend</SelectItem>
+                            <SelectItem value="totalSpend">Sort: Total spend</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </CardTitle>
                     </CardHeader>
-                    <CardContent className="h-[320px]">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart
-                          data={topRiskyBySpend}
-                          layout="vertical"
-                          margin={{ left: 60 }}
-                          onClick={(state: any) => {
-                            const label = state?.activeLabel;
-                            if (label) setDrillCategory(label);
-                          }}
-                        >
-                          <CartesianGrid strokeDasharray="3 3" />
-                          <XAxis type="number" tickFormatter={(v: any) => fmtMoney(Number(v))} />
-                          <YAxis dataKey="category" type="category" width={160} />
-                          <Tooltip formatter={(v: any) => fmtMoney(Number(v))} />
-                          <Legend />
-                          <Bar dataKey="highRiskSpend" name="High risk spend" onClick={(d: any) => setDrillCategory(d?.payload?.category ?? null)} />
-                          <Bar dataKey="totalSpend" name="Total spend" onClick={(d: any) => setDrillCategory(d?.payload?.category ?? null)} />
-                        </BarChart>
-                      </ResponsiveContainer>
+                    <CardContent className="max-h-[360px] overflow-auto">
+                      <div style={{ height: spendChartHeight }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={topRiskyBySpend}
+                            layout="vertical"
+                            margin={{ left: 80 }}
+                            onClick={(state: any) => {
+                              const label = state?.activeLabel;
+                              if (label) {
+                                setDrillCategory(label);
+                                setOverviewInsight({
+                                  title: `Category spend — ${label}`,
+                                  detail: `Source: Fact rows aggregated by category for ${overviewCountry}. Bars show high-risk vs total spend.`,
+                                });
+                              }
+                            }}
+                          >
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis type="number" tickFormatter={(v: any) => fmtMoney(Number(v))} />
+                            <YAxis dataKey="category" type="category" width={200} tickFormatter={(v: any) => shortLabel(String(v), 26)} />
+                            <Tooltip formatter={(v: any) => fmtMoney(Number(v))} labelFormatter={(v: any) => String(v)} />
+                            <Legend />
+                            <Bar
+                              dataKey="highRiskSpend"
+                              name="High risk spend"
+                              fill="#fca5a5"
+                              onClick={(d: any) => {
+                                const label = d?.payload?.category;
+                                if (label) {
+                                  setDrillCategory(label);
+                                  setOverviewInsight({
+                                    title: `High risk spend — ${label}`,
+                                    detail: `Source: Fact rows aggregated by category for ${overviewCountry}. High-risk spend includes suppliers marked high risk.`,
+                                  });
+                                }
+                              }}
+                            />
+                            <Bar
+                              dataKey="totalSpend"
+                              name="Total spend"
+                              fill="#93c5fd"
+                              onClick={(d: any) => {
+                                const label = d?.payload?.category;
+                                if (label) {
+                                  setDrillCategory(label);
+                                  setOverviewInsight({
+                                    title: `Total spend — ${label}`,
+                                    detail: `Source: Fact rows aggregated by category for ${overviewCountry}. Total spend includes all suppliers.`,
+                                  });
+                                }
+                              }}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
                     </CardContent>
                   </Card>
                 </div>
@@ -1686,7 +1961,13 @@ export default function SupplierRiskOpsDashboard() {
                           margin={{ left: 10, right: 10 }}
                           onClick={(state: any) => {
                             const label = state?.activeLabel;
-                            if (label) setDrillCountry(label);
+                            if (label) {
+                              setDrillCountry(label);
+                              setOverviewInsight({
+                                title: `Country suppliers — ${label}`,
+                                detail: `Source: Supplier master filtered by ${overviewCountry}. Bars show high-risk vs total suppliers by country.`,
+                              });
+                            }
                           }}
                         >
                           <CartesianGrid strokeDasharray="3 3" />
@@ -1694,8 +1975,36 @@ export default function SupplierRiskOpsDashboard() {
                           <YAxis />
                           <Tooltip />
                           <Legend />
-                          <Bar dataKey="highRiskSuppliers" name="High risk" onClick={(d: any) => setDrillCountry(d?.payload?.country ?? null)} />
-                          <Bar dataKey="suppliers" name="Total" onClick={(d: any) => setDrillCountry(d?.payload?.country ?? null)} />
+                          <Bar
+                            dataKey="highRiskSuppliers"
+                            name="High risk"
+                            fill="#fca5a5"
+                            onClick={(d: any) => {
+                              const label = d?.payload?.country;
+                              if (label) {
+                                setDrillCountry(label);
+                                setOverviewInsight({
+                                  title: `High risk suppliers — ${label}`,
+                                  detail: `Source: Supplier master filtered by ${overviewCountry}. High risk set uses overrides + data flags + policy rules.`,
+                                });
+                              }
+                            }}
+                          />
+                          <Bar
+                            dataKey="suppliers"
+                            name="Total"
+                            fill="#93c5fd"
+                            onClick={(d: any) => {
+                              const label = d?.payload?.country;
+                              if (label) {
+                                setDrillCountry(label);
+                                setOverviewInsight({
+                                  title: `Total suppliers — ${label}`,
+                                  detail: `Source: Supplier master filtered by ${overviewCountry}. Total suppliers include all risk states.`,
+                                });
+                              }
+                            }}
+                          />
                         </BarChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1713,8 +2022,26 @@ export default function SupplierRiskOpsDashboard() {
                           <YAxis />
                           <Tooltip formatter={(v: any, n: any) => (n === "spend" ? fmtMoney(Number(v)) : v)} />
                           <Legend />
-                          <Bar dataKey="suppliers" name="Suppliers" />
-                          <Bar dataKey="spend" name="Spend" />
+                          <Bar
+                            dataKey="suppliers"
+                            name="Suppliers"
+                            onClick={(d: any) =>
+                              setOverviewInsight({
+                                title: `Risk mix suppliers — ${d?.payload?.risk}`,
+                                detail: `Source: Supplier master filtered by ${overviewCountry}. Bars show supplier counts by risk tier.`,
+                              })
+                            }
+                          />
+                          <Bar
+                            dataKey="spend"
+                            name="Spend"
+                            onClick={(d: any) =>
+                              setOverviewInsight({
+                                title: `Risk mix spend — ${d?.payload?.risk}`,
+                                detail: `Source: Supplier master filtered by ${overviewCountry}. Spend is aggregated from fact rows per supplier.`,
+                              })
+                            }
+                          />
                         </BarChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1734,7 +2061,13 @@ export default function SupplierRiskOpsDashboard() {
                           margin={{ left: 10, right: 10 }}
                           onClick={(state: any) => {
                             const label = state?.activeLabel;
-                            if (label) setDrillCountry(label);
+                            if (label) {
+                              setDrillCountry(label);
+                              setOverviewInsight({
+                                title: `Country spend — ${label}`,
+                                detail: `Source: Fact rows aggregated by country for ${overviewCountry}. Bars show high-risk vs total spend.`,
+                              });
+                            }
                           }}
                         >
                           <CartesianGrid strokeDasharray="3 3" />
@@ -1742,8 +2075,36 @@ export default function SupplierRiskOpsDashboard() {
                           <YAxis tickFormatter={(v: any) => fmtMoney(Number(v))} />
                           <Tooltip formatter={(v: any) => fmtMoney(Number(v))} />
                           <Legend />
-                          <Bar dataKey="highRiskSpend" name="High risk spend" onClick={(d: any) => setDrillCountry(d?.payload?.country ?? null)} />
-                          <Bar dataKey="totalSpend" name="Total spend" onClick={(d: any) => setDrillCountry(d?.payload?.country ?? null)} />
+                          <Bar
+                            dataKey="highRiskSpend"
+                            name="High risk spend"
+                            fill="#fca5a5"
+                            onClick={(d: any) => {
+                              const label = d?.payload?.country;
+                              if (label) {
+                                setDrillCountry(label);
+                                setOverviewInsight({
+                                  title: `High risk spend — ${label}`,
+                                  detail: `Source: Fact rows aggregated by country for ${overviewCountry}. High-risk spend uses high-risk supplier mapping.`,
+                                });
+                              }
+                            }}
+                          />
+                          <Bar
+                            dataKey="totalSpend"
+                            name="Total spend"
+                            fill="#93c5fd"
+                            onClick={(d: any) => {
+                              const label = d?.payload?.country;
+                              if (label) {
+                                setDrillCountry(label);
+                                setOverviewInsight({
+                                  title: `Total spend — ${label}`,
+                                  detail: `Source: Fact rows aggregated by country for ${overviewCountry}. Total spend includes all suppliers.`,
+                                });
+                              }
+                            }}
+                          />
                         </BarChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1756,21 +2117,41 @@ export default function SupplierRiskOpsDashboard() {
                     <CardContent className="h-[320px]">
                       <ResponsiveContainer width="100%" height="100%">
                         <BarChart
-                          data={[...countryMetrics]
+                          data={[...overviewCountryMetrics]
                             .filter((c) => c.suppliers >= 10)
                             .sort((a, b) => b.riskShare - a.riskShare)
                             .slice(0, 10)}
                           margin={{ left: 10, right: 10 }}
                           onClick={(state: any) => {
                             const label = state?.activeLabel;
-                            if (label) setDrillCountry(label);
+                            if (label) {
+                              setDrillCountry(label);
+                              setOverviewInsight({
+                                title: `High risk share — ${label}`,
+                                detail: `Source: Supplier master filtered by ${overviewCountry}. Risk share = high-risk suppliers / total suppliers.`,
+                              });
+                            }
                           }}
                         >
                           <CartesianGrid strokeDasharray="3 3" />
                           <XAxis dataKey="country" />
                           <YAxis tickFormatter={(v: any) => `${Math.round(Number(v) * 100)}%`} />
                           <Tooltip formatter={(v: any) => `${Math.round(Number(v) * 100)}%`} />
-                          <Bar dataKey="riskShare" name="High risk share" onClick={(d: any) => setDrillCountry(d?.payload?.country ?? null)} />
+                          <Bar
+                            dataKey="riskShare"
+                            name="High risk share"
+                            fill="#fca5a5"
+                            onClick={(d: any) => {
+                              const label = d?.payload?.country;
+                              if (label) {
+                                setDrillCountry(label);
+                                setOverviewInsight({
+                                  title: `High risk share — ${label}`,
+                                  detail: `Source: Supplier master filtered by ${overviewCountry}.`,
+                                });
+                              }
+                            }}
+                          />
                         </BarChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1800,17 +2181,52 @@ export default function SupplierRiskOpsDashboard() {
                         <Table>
                           <TableHeader>
                             <TableRow>
-                              <TableHead>Supplier</TableHead>
-                              <TableHead>Risk</TableHead>
-                              <TableHead>Contract</TableHead>
-                              <TableHead className="text-right">PO (slice)</TableHead>
-                              <TableHead className="text-right">Spend (slice)</TableHead>
-                              <TableHead className="text-right">Overall spend</TableHead>
-                              <TableHead>Category</TableHead>
+                              <TableHead>
+                                <button className="flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "supplier")}>
+                                  Supplier
+                                  {drillSort.key === "supplier" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead>
+                                <button className="flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "risk")}>
+                                  Risk
+                                  {drillSort.key === "risk" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead>
+                                <button className="flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "contract")}>
+                                  Contract
+                                  {drillSort.key === "contract" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "poInSlice")}>
+                                  PO (slice)
+                                  {drillSort.key === "poInSlice" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "spendInSlice")}>
+                                  Spend (slice)
+                                  {drillSort.key === "spendInSlice" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "totalSpend")}>
+                                  Overall spend
+                                  {drillSort.key === "totalSpend" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead>
+                                <button className="flex items-center gap-1" onClick={() => toggleSortKey(setDrillSort, "category")}>
+                                  Category
+                                  {drillSort.key === "category" ? (drillSort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
-                            {(drillCategory ? drillSuppliers : drillSuppliersByCountry).map((s) => (
+                            {drillRows.map((s) => (
                               <TableRow key={s.code}>
                                 <TableCell>
                                   <div className="font-medium">{s.canonicalName}</div>
@@ -1842,6 +2258,23 @@ export default function SupplierRiskOpsDashboard() {
                           </TableBody>
                         </Table>
                       </div>
+                    </CardContent>
+                  </Card>
+                ) : null}
+
+                {overviewInsight ? (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle className="flex items-center justify-between text-base">
+                        <span>Overview analysis</span>
+                        <Button variant="outline" size="sm" onClick={() => setOverviewInsight(null)}>
+                          Close
+                        </Button>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      <div className="text-sm font-medium">{overviewInsight.title}</div>
+                      <div className="mt-2 text-sm text-muted-foreground">{overviewInsight.detail}</div>
                     </CardContent>
                   </Card>
                 ) : null}
@@ -1931,10 +2364,49 @@ export default function SupplierRiskOpsDashboard() {
 
                     <Separator className="my-3" />
 
+                    <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-muted/40 p-3">
+                      <label className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4"
+                          checked={selectedSuppliers.length > 0 && selectedSuppliers.length === supplierFiltered.length}
+                          onChange={(e) => setSelectedFromVisible(supplierFiltered, e.target.checked)}
+                        />
+                        Select page ({selectedSuppliers.length})
+                      </label>
+                      <Select value={selectionRisk} onValueChange={(v: any) => setSelectionRisk(v)}>
+                        <SelectTrigger className="w-[180px]">
+                          <SelectValue placeholder="Risk" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="Keep">Keep risk</SelectItem>
+                          <SelectItem value="High">High</SelectItem>
+                          <SelectItem value="Non-risk">Non-risk</SelectItem>
+                          <SelectItem value="Unknown">Unknown</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Select value={selectionEvaluation} onValueChange={(v: any) => setSelectionEvaluation(v)}>
+                        <SelectTrigger className="w-[180px]">
+                          <SelectValue placeholder="Evaluated" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="Keep">Keep evaluation</SelectItem>
+                          <SelectItem value="Evaluated">Evaluated</SelectItem>
+                          <SelectItem value="Not evaluated">Not evaluated</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Button className="gap-2" variant="destructive" onClick={applySelectionBulk}>
+                        Set as Risk/Evaluated
+                      </Button>
+                    </div>
+
                     <div className="max-h-[560px] overflow-auto rounded-2xl border">
                       <Table>
                         <TableHeader>
                           <TableRow>
+                            <TableHead className="w-[52px]">
+                              <span className="sr-only">Select</span>
+                            </TableHead>
                             <TableHead>Supplier</TableHead>
                             <TableHead>Risk</TableHead>
                             <TableHead>Evaluated</TableHead>
@@ -1948,6 +2420,14 @@ export default function SupplierRiskOpsDashboard() {
                         <TableBody>
                           {supplierFiltered.map((s) => (
                             <TableRow key={s.code}>
+                              <TableCell>
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4"
+                                  checked={selectedSuppliers.includes(s.code)}
+                                  onChange={() => toggleSelectedSupplier(s.code)}
+                                />
+                              </TableCell>
                               <TableCell className="min-w-[280px]">
                                 <div className="font-medium">{s.canonicalName}</div>
                                 <div className="text-xs text-muted-foreground">{s.code}</div>
@@ -2264,15 +2744,40 @@ export default function SupplierRiskOpsDashboard() {
                         <Table>
                           <TableHeader>
                             <TableRow>
-                              <TableHead>Category</TableHead>
-                              <TableHead className="text-right">Suppliers</TableHead>
-                              <TableHead className="text-right">High risk</TableHead>
-                              <TableHead className="text-right">Risk share</TableHead>
-                              <TableHead className="text-right">Spend</TableHead>
+                              <TableHead>
+                                <button className="flex items-center gap-1" onClick={() => toggleSortKey(setCategorySort, "category")}>
+                                  Category
+                                  {categorySort.key === "category" ? (categorySort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setCategorySort, "suppliers")}>
+                                  Suppliers
+                                  {categorySort.key === "suppliers" ? (categorySort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setCategorySort, "highRiskSuppliers")}>
+                                  High risk
+                                  {categorySort.key === "highRiskSuppliers" ? (categorySort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setCategorySort, "riskShare")}>
+                                  Risk share
+                                  {categorySort.key === "riskShare" ? (categorySort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
+                              <TableHead className="text-right">
+                                <button className="ml-auto flex items-center gap-1" onClick={() => toggleSortKey(setCategorySort, "totalSpend")}>
+                                  Spend
+                                  {categorySort.key === "totalSpend" ? (categorySort.dir === "asc" ? "↑" : "↓") : null}
+                                </button>
+                              </TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
-                            {categoryMetrics.map((c) => (
+                            {sortedCategoryMetrics.map((c) => (
                               <TableRow key={c.category}>
                                 <TableCell className="min-w-[240px]">{c.category}</TableCell>
                                 <TableCell className="text-right">{c.suppliers}</TableCell>
@@ -2409,7 +2914,12 @@ export default function SupplierRiskOpsDashboard() {
 
                               <div className="mt-3 grid gap-2 md:grid-cols-2">
                                 {d.candidates.map((c) => (
-                                  <div key={c.name} className="flex items-center justify-between gap-2 rounded-2xl border p-3">
+                                  <div
+                                    key={c.name}
+                                    className={`flex items-center justify-between gap-2 rounded-2xl border p-3 ${
+                                      c.name === d.recommended ? "border-emerald-200 bg-emerald-50" : "border-slate-200 bg-slate-100"
+                                    }`}
+                                  >
                                     <div>
                                       <div className="font-medium">{c.name}</div>
                                       <div className="text-xs text-muted-foreground">Seen {c.count}×</div>
@@ -2507,6 +3017,31 @@ export default function SupplierRiskOpsDashboard() {
 
                     <Card>
                       <CardContent className="p-4">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <div className="text-sm font-medium">Set evaluation status</div>
+                            <div className="text-xs text-muted-foreground">Mark supplier as evaluated</div>
+                          </div>
+                          <Select value={bulkEvaluation} onValueChange={(v: any) => setBulkEvaluation(v)}>
+                            <SelectTrigger className="w-[180px]">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="Evaluated">Evaluated</SelectItem>
+                              <SelectItem value="Not evaluated">Not evaluated</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="mt-3 flex justify-end">
+                          <Button className="gap-2" variant="outline" onClick={bulkApplyEvaluation}>
+                            <RefreshCw className="h-4 w-4" /> Apply
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+
+                    <Card>
+                      <CardContent className="p-4">
                         <div>
                           <div className="text-sm font-medium">Set canonical name</div>
                           <div className="text-xs text-muted-foreground">Use this to unify name across the database.</div>
@@ -2523,6 +3058,98 @@ export default function SupplierRiskOpsDashboard() {
                 </div>
 
                 <Separator />
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-base">Bulk by name search</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="grid gap-3 md:grid-cols-2">
+                      <div>
+                        <div className="text-sm font-medium">Find supplier by name or code</div>
+                        <div className="text-xs text-muted-foreground">Type a few letters to list matching suppliers.</div>
+                        <Input value={bulkNameQuery} onChange={(e) => setBulkNameQuery(e.target.value)} placeholder="e.g., Nestle, 3302858" className="mt-2" />
+                      </div>
+                      <div className="rounded-2xl border bg-muted/30 p-3 text-xs text-muted-foreground">
+                        Use the actions to add a supplier code into the bulk list, or instantly apply the selected risk / evaluation status.
+                      </div>
+                    </div>
+
+                    <div className="mt-3 max-h-[320px] overflow-auto rounded-2xl border">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Supplier</TableHead>
+                            <TableHead>Risk</TableHead>
+                            <TableHead>Evaluated</TableHead>
+                            <TableHead className="text-right">Spend</TableHead>
+                            <TableHead className="text-right">Actions</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {bulkNameMatches.length === 0 ? (
+                            <TableRow>
+                              <TableCell colSpan={5} className="text-center text-sm text-muted-foreground">
+                                No matches yet. Start typing a name.
+                              </TableCell>
+                            </TableRow>
+                          ) : (
+                            bulkNameMatches.map((s) => (
+                              <TableRow key={s.code}>
+                                <TableCell className="min-w-[240px]">
+                                  <div className="font-medium">{s.canonicalName}</div>
+                                  <div className="text-xs text-muted-foreground">{s.code}</div>
+                                </TableCell>
+                                <TableCell>
+                                  <RiskBadge risk={s.risk} />
+                                </TableCell>
+                                <TableCell>
+                                  {s.evaluated ? <Badge variant="secondary">Yes</Badge> : <Badge variant="outline">No</Badge>}
+                                </TableCell>
+                                <TableCell className="text-right">{fmtMoney(s.totalSpend)}</TableCell>
+                                <TableCell className="text-right">
+                                  <div className="flex flex-wrap justify-end gap-2">
+                                    <Button size="sm" variant="outline" onClick={() => addBulkCode(s.code)}>
+                                      Add to list
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      onClick={() =>
+                                        applyOverrideToCodes([s.code], { risk: bulkRisk }, `Risk set: ${bulkRisk} for ${s.code}`, {
+                                          action: "risk",
+                                          risk: bulkRisk,
+                                          count: 1,
+                                          sample: [s.code],
+                                        })
+                                      }
+                                    >
+                                      Set risk
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() =>
+                                        applyOverrideToCodes(
+                                          [s.code],
+                                          { evaluated: bulkEvaluation === "Evaluated" },
+                                          `Evaluation set: ${bulkEvaluation} for ${s.code}`,
+                                          { action: "evaluated", evaluated: bulkEvaluation === "Evaluated", count: 1, sample: [s.code] }
+                                        )
+                                      }
+                                    >
+                                      Set evaluated
+                                    </Button>
+                                  </div>
+                                </TableCell>
+                              </TableRow>
+                            ))
+                          )}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </CardContent>
+                </Card>
 
                 <div className="text-xs text-muted-foreground">
                   Governance tip: use Bulk to mass-set known risk/non-risk suppliers and immediately shrink the evaluation queue.
